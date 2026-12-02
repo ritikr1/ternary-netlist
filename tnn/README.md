@@ -27,6 +27,7 @@ MNIST is downloaded on first run to `build/mnist/`.
 | `compiler.py` | ternary matrix → adder graph: `naive`, `cse` (most frequent pair), `cse_bits` (largest FA-bit saving). Reports FA-bit cost |
 | `emit_verilog.py` | hardwired Verilog, `--arch serial` (MSB-first, 16 compute cycles) or `--arch parallel` (2 cycles) (idea 1) |
 | `run_sim.py` | Icarus testbench; compares every logit + prediction to golden |
+| `pareto.py` | trains config × seed grid; accuracy vs. FA-bits CSV + plot |
 | `synth.py` | Yosys `synth_xilinx -family xc7` LUT/CARRY4/FF counts; `--sweep` calibrates FA-bits vs. LUTs (about 40 min) |
 
 ## Stage-0 results (2026-12-01, seed 0, 30 epochs, 93.08% integer test accuracy)
@@ -52,3 +53,30 @@ The bit-level cost model is validated.
    becomes a 2-bit node and saves nothing), and `cse_bits` correctly refuses to share.
    Serial gains need multi-input group extraction, not pairs.
 4. `cse_bits` ≈ `cse` in parallel mode. Frequency is already a good proxy when widths are uniform.
+
+## Co-training sweep (2026-12-02, `make pareto`, 3 seeds per config)
+
+Training defaults are now lr 1e-2, 60 epochs, batch 128: **96.6 ± 0.3%** (was 93.1%).
+Cost = FA-bits for bit-parallel + `cse_bits`. Plot: `build/pareto/pareto.png`.
+
+| config | accuracy | nonzeros | FA-bits (parallel+CSE) |
+|---|---|---|---|
+| baseline | 96.6 ± 0.3% | 7,982 | 30,311 |
+| fanin=32 | 95.4 ± 0.1% | 2,261 | 12,866 |
+| l1=0.3 | 95.9 ± 0.3% | 2,937 | 14,104 |
+| **l1=1** | **94.1 ± 0.4%** | 1,525 | **7,970** |
+| share=0.0003 | 95.6 ± 0.4% | 3,927 | 15,036 |
+| share=0.001 | 92.2 ± 1.1% | 4,866 | 7,948 |
+| sharek4=0.003 | 92.1 ± 1.1% | 5,222 | 9,004 |
+| share=0.001 + l1=0.3 | 95.4 ± 0.3% | 2,931 | 14,046 |
+
+**Finding: the row-similarity sharing reward (`--share`, cosine² between rows, all-pairs or
+top-k) does NOT beat plain sparsity.** At low λ it acts like a sparsifier. At higher λ rows
+collapse together and accuracy falls (92% at about 8k FA-bits, where L1 gets 94%). It does make
+models far more shareable (about 1.6 FA-bits per nonzero vs. 3.8 baseline and 5.2 for L1), but
+by destroying row diversity, not by sharing sub-patterns.
+Yosys check (seed 0, parallel + `cse_bits`): baseline 30.6k FA → **46.4k LUTs**;
+l1=1 8.1k FA → **10.8k LUTs** (4.3× smaller, fits a Z7-10, bit-exact in sim);
+share=0.001 8.0k FA → 10.0k LUTs.
+
+Takeaway: reward shared **sub-patterns** (blocks or partial sums), not whole-row similarity.

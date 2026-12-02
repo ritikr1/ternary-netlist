@@ -7,6 +7,11 @@ Hardware-aware knobs (idea 3: co-train model with layout):
   --thresh  ternary zero threshold as multiple of mean|w| (higher -> sparser -> fewer wires)
   --l1      L1 pressure on latent weights (pushes more weights to 0)
   --fanin   max nonzeros per neuron (bounded adder-tree size / routing)
+  --share   reward for cross-row sharing: mean squared cosine between distinct
+            ternary rows. Rows that agree (or exactly disagree) on many inputs produce
+            signed pairs the CSE compiler can share. Cosine, so density isn't rewarded.
+  --share-topk  if >0, each row is only rewarded for its k most similar rows
+            (local clusters share; clusters stay diverse). 0 = all pairs.
 """
 import argparse
 import os
@@ -54,6 +59,7 @@ class TernaryMLP(nn.Module):
         self.log2s = nn.Parameter(torch.tensor(8.0))  # requant shift, rounded in forward
         self.temp = nn.Parameter(torch.tensor(-6.0))  # loss-only logit scale (argmax-invariant)
         self.thresh, self.fanin = thresh, fanin
+        self.share_topk = 0
 
     def s1(self):
         s = self.log2s
@@ -65,6 +71,21 @@ class TernaryMLP(nn.Module):
         acc1 = x @ q1.t()
         h = torch.clamp(FloorSTE.apply(acc1 * torch.pow(2.0, -self.s1())), 0, 255)
         return (h @ q2.t()) * torch.exp(self.temp)
+
+    def share_score(self):
+        """Mean squared cosine between distinct rows (STE through ternary)."""
+        tot = 0.0
+        for w in (self.w1, self.w2):
+            q = Ternary.apply(w, self.thresh, self.fanin)
+            nrm = torch.sqrt((q * q).sum(1, keepdim=True) + 1.0)
+            g = (q / nrm) @ (q / nrm).t()
+            off = (g - torch.diag(torch.diag(g))) ** 2
+            k = min(self.share_topk, q.shape[0] - 1)
+            if k:
+                tot = tot + off.topk(k, dim=1).values.mean()
+            else:
+                tot = tot + off.sum() / (q.shape[0] * (q.shape[0] - 1))
+        return tot
 
     def export(self):
         with torch.no_grad():
@@ -78,27 +99,34 @@ class TernaryMLP(nn.Module):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--hidden", type=int, default=64)
-    p.add_argument("--epochs", type=int, default=15)
+    p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--thresh", type=float, default=0.5)
     p.add_argument("--l1", type=float, default=0.0)
     p.add_argument("--fanin", type=int, default=0)
+    p.add_argument("--share", type=float, default=0.0)
+    p.add_argument("--share-topk", type=int, default=0)
     p.add_argument("--out", default="build/model.npz")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--lr", type=float, default=1e-2)
+    p.add_argument("--bs", type=int, default=128)
     a = p.parse_args()
     torch.manual_seed(a.seed)
 
     tx, ty, vx, vy = data.load()
     X, Y = torch.tensor(tx, dtype=torch.float32), torch.tensor(ty)
     m = TernaryMLP(a.hidden, a.thresh, a.fanin)
-    opt = torch.optim.Adam(m.parameters(), lr=2e-3)
+    m.share_topk = a.share_topk
+    opt = torch.optim.Adam(m.parameters(), lr=a.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.epochs)
     for ep in range(a.epochs):
         perm = torch.randperm(len(X))
-        for i in range(0, len(X), 256):
-            idx = perm[i:i + 256]
+        for i in range(0, len(X), a.bs):
+            idx = perm[i:i + a.bs]
             loss = F.cross_entropy(m(X[idx]), Y[idx])
             if a.l1:
                 loss = loss + a.l1 * (m.w1.abs().mean() + m.w2.abs().mean())
+            if a.share:
+                loss = loss - a.share * m.share_score()
             opt.zero_grad()
             loss.backward()
             opt.step()

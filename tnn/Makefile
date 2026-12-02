@@ -4,7 +4,7 @@ MODEL ?= build/model.npz
 all: train stats sim synth
 
 train:            ## ternary QAT -> build/model.npz (add ARGS="--fanin 48 --thresh 0.7" etc.)
-	$(PY) train.py --epochs 30 --out $(MODEL) $(ARGS)
+	$(PY) train.py --out $(MODEL) $(ARGS)
 
 stats:            ## adds + FA-bit cost per mode, bit-serial and bit-parallel inputs
 	$(PY) compiler.py $(MODEL)
@@ -22,7 +22,10 @@ synth:            ## Yosys xc7 LUT/FF estimate, serial+parallel x naive/cse
 sweep:            ## calibration: does FA-bit cost predict LUTs? -> build/sweep.csv
 	$(PY) synth.py --model $(MODEL) --sweep
 
+pareto:           ## co-training sweep: accuracy vs FA-bits over knobs x 3 seeds (~5 min)
+	$(PY) pareto.py
+
 verilog:
 	$(PY) emit_verilog.py --model $(MODEL) --mode cse --out build/tnn_top.v
 
-.PHONY: all train stats sim synth sweep verilog
+.PHONY: all train stats sim synth sweep pareto verilog
