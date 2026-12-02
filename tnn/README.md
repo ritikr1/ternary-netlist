@@ -145,3 +145,33 @@ so neurons can see all 256 8-bit inputs and L1 picks the few that matter.
 
 Reproduce: `python3 logicnets.py --layers 256,512,512,256,128,10 --fanin 6 --bits 2 --epochs 60 --synth`
 (about 30 min); ours: `python3 train.py --hidden 128 --l1 1` then `synth.py`-style parallel/`cse_bits`.
+
+## Reality check: published state of the art (2026-12-02)
+
+Verified from primary sources (NeuraLUT-Assemble arXiv 2504.00592, Table IV; PolyLUT-Add
+arXiv 2406.04910, Table III). MNIST 28×28, Vivado 2020.1 post-P&R, xcvu9p:
+
+| method | accuracy | LUTs | Fmax | latency |
+|---|---|---|---|---|
+| DWN (2024) | 97.8% | **2,092** | 873 MHz | 9.2 ns |
+| TreeLUT | 96.6% | 4,478 | 791 MHz | 2.5 ns |
+| NeuraLUT-Assemble (2025) | 97.9% | 5,070 | 863 MHz | 2.1 ns |
+| PolyLUT-Add | 96% | 14,810 | 625 MHz | 10 ns |
+| NeuraLUT | 96% | 54,798 | 431 MHz | 12 ns |
+| PolyLUT | 97.5% | 75,131 | 353 MHz | 17 ns |
+| FINN | 96% | 91,131 | 200 MHz | 310 ns |
+
+Ours on 28×28 (`train.py --res 28`; LUTs estimated as 1.38 × FA-bits, the measured ratio):
+
+| ours | accuracy | FA-bits | est. LUTs |
+|---|---|---|---|
+| hidden 64, L1=1 | 95.4% | 19,548 | ~27k |
+| hidden 128, L1=1 | 96.2% | 32,550 | ~45k |
+| hidden 256, L1=1 | 96.6% | 50,024 | ~69k |
+
+**Conclusion: our approach beats 2020–2024 LUT-network methods (LogicNets, PolyLUT, NeuraLUT),
+but current methods (DWN, NeuraLUT-Assemble, TreeLUT) are about 9–20× smaller at higher accuracy.
+The LogicNets "win" does not survive contact with the state of the art.** Pipelining cannot close that gap, so it was not built.
+
+Likely reason: our neurons add **8-bit** activations with wide adders. The winners use 1–2-bit
+(thermometer/binary) signals and learned LUT-6 functions, which map 1:1 onto FPGA fabric.

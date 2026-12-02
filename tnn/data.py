@@ -41,9 +41,11 @@ def downsample16(x):
     return (x >> 2).astype(np.uint8).reshape(-1, 256)
 
 
-def load():
-    tx = downsample16(_images(_fetch(FILES["train_x"])))
+def load(res=16):
+    """res=16: 16x16 (256 inputs, default); res=28: full MNIST (784 inputs)."""
+    prep = downsample16 if res == 16 else (lambda x: x.reshape(-1, 784))
+    tx = prep(_images(_fetch(FILES["train_x"])))
     ty = _labels(_fetch(FILES["train_y"]))
-    vx = downsample16(_images(_fetch(FILES["test_x"])))
+    vx = prep(_images(_fetch(FILES["test_x"])))
     vy = _labels(_fetch(FILES["test_y"]))
     return tx, ty, vx, vy

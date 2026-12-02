@@ -90,9 +90,9 @@ def codebook_quant(w, C, thresh, update=True, iters=2, skip=0.0):
 
 
 class TernaryMLP(nn.Module):
-    def __init__(self, hidden, thresh, fanin):
+    def __init__(self, hidden, thresh, fanin, n_in=256):
         super().__init__()
-        self.w1 = nn.Parameter(torch.randn(hidden, 256) * 0.05)
+        self.w1 = nn.Parameter(torch.randn(hidden, n_in) * 0.05)
         self.w2 = nn.Parameter(torch.randn(10, hidden) * 0.05)
         self.log2s = nn.Parameter(torch.tensor(8.0))  # requant shift, rounded in forward
         self.temp = nn.Parameter(torch.tensor(-6.0))  # loss-only logit scale (argmax-invariant)
@@ -162,6 +162,7 @@ def main():
     p.add_argument("--share-topk", type=int, default=0)
     p.add_argument("--codebook", type=int, default=0, help="patterns per block (0 = off)")
     p.add_argument("--block", type=int, default=8)
+    p.add_argument("--res", type=int, default=16, choices=[16, 28], help="input resolution")
     p.add_argument("--block-skip", type=float, default=0.0,
                    help="zero row-blocks with latent norm < this x mean block norm")
     p.add_argument("--out", default="build/model.npz")
@@ -171,9 +172,9 @@ def main():
     a = p.parse_args()
     torch.manual_seed(a.seed)
 
-    tx, ty, vx, vy = data.load()
+    tx, ty, vx, vy = data.load(a.res)
     X, Y = torch.tensor(tx, dtype=torch.float32), torch.tensor(ty)
-    m = TernaryMLP(a.hidden, a.thresh, a.fanin)
+    m = TernaryMLP(a.hidden, a.thresh, a.fanin, n_in=tx.shape[1])
     m.share_topk = a.share_topk
     if a.codebook:
         m.enable_codebook(a.codebook, a.block)
