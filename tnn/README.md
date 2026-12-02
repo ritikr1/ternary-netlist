@@ -24,10 +24,10 @@ MNIST is downloaded on first run to `build/mnist/`.
 | `data.py` | MNIST loader (no torchvision), integer 2×2 pooling to 16×16 uint8 |
 | `train.py` | ternary QAT. Forward pass == integer model. Knobs: `--thresh`, `--l1`, `--fanin` (idea 3) |
 | `golden.py` | integer reference: `h = clamp(W1·x >> s1, 0, 255)`, `logits = W2·h` |
-| `compiler.py` | ternary matrix → adder graph: `naive`, `cse` (most frequent pair), `cse_bits` (largest FA-bit saving). Reports FA-bit cost |
+| `compiler.py` | ternary matrix → adder graph: `naive`, `cse`, `cse_bits` (largest FA-bit saving), `block16`/`block8` (pattern-per-block). Reports FA-bit cost |
 | `emit_verilog.py` | hardwired Verilog, `--arch serial` (MSB-first, 16 compute cycles) or `--arch parallel` (2 cycles) (idea 1) |
 | `run_sim.py` | Icarus testbench; compares every logit + prediction to golden |
-| `pareto.py` | trains config × seed grid; accuracy vs. FA-bits CSV + plot |
+| `pareto.py` | trains config × seed grid (incl. codebook); accuracy vs. FA-bits CSV + plot |
 | `synth.py` | Yosys `synth_xilinx -family xc7` LUT/CARRY4/FF counts; `--sweep` calibrates FA-bits vs. LUTs (about 40 min) |
 
 ## Stage-0 results (2026-12-01, seed 0, 30 epochs, 93.08% integer test accuracy)
@@ -80,3 +80,32 @@ l1=1 8.1k FA → **10.8k LUTs** (4.3× smaller, fits a Z7-10, bit-exact in sim);
 share=0.001 8.0k FA → 10.0k LUTs.
 
 Takeaway: reward shared **sub-patterns** (blocks or partial sums), not whole-row similarity.
+
+## Block codebook (2026-12-02, seed 0)
+
+`--codebook P --block g [--block-skip t]`: in each block of g inputs, every row uses ± one of
+P shared ternary patterns (sign-invariant k-means on latent weights, STE), and optionally
+skips the whole block. Compile mode `block16`/`block8` builds each distinct pattern once and
+rows add pattern signals; it is bit-exact in sim (parallel and serial). FA-bits are the best
+of `cse_bits` and `block16`:
+
+| hidden | config | accuracy | FA-bits |
+|---|---|---|---|
+| 64 | baseline | 96.9% | 30,629 |
+| 64 | l1=0.3 | 96.4% | 14,607 |
+| 64 | **l1=1** | **94.1%** | **8,066** |
+| 64 | cb8 b16 skip=1.0 | 93.5% | 14,638 |
+| 64 | cb8 b16 l1=0.3 skip=0.7 | 92.1% | 11,453 |
+| 256 | baseline | 98.0% | 112,258 |
+| 256 | l1=0.3 | 97.4% | 38,796 |
+| 256 | **l1=1** | **96.4%** | **19,145** |
+| 256 | cb8 b16 skip=1.0 | 96.6% | 42,340 |
+| 256 | cb8 b16 l1=0.3 skip=0.7 | 95.5% | 28,787 |
+
+**Finding: the learned block codebook also loses to plain L1, at both 64 and 256 rows.**
+With bit-parallel inputs, cost is roughly Σ over rows of Σ operand width. Sparsity removes
+operands outright; sharing merges operands into *wider* ones and constrains the model.
+Sharing gains did not grow enough with 4× rows to change that.
+
+**Side finding: go wide and sparse.** Hidden 256 + L1 (96.4%, 19.1k FA) nearly matches the
+hidden-64 baseline (96.9%, 30.6k FA) at 38% lower cost.

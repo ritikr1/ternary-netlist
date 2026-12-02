@@ -44,7 +44,7 @@ endmodule
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="build/model.npz")
-    p.add_argument("--mode", choices=["naive", "cse", "cse_bits"], default="cse")
+    p.add_argument("--mode", choices=["naive", "cse", "cse_bits", "block16", "block8"], default="cse")
     p.add_argument("--arch", choices=["serial", "parallel"], default="serial")
     p.add_argument("-n", type=int, default=1000)
     a = p.parse_args()

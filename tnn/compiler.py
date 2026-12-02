@@ -96,12 +96,17 @@ def _key(a, sa, b, sb):
 
 
 def cse(W, score="count", in_max=1, max_nodes=None, verbose=False):
-    n_in = W.shape[1]
-    rows = rows_from_matrix(W)
-    nodes = []
+    return _cse_rows(W.shape[1], rows_from_matrix(W), [], score, in_max, max_nodes, verbose)
+
+
+def _cse_rows(n_in, rows, nodes, score="count", in_max=1, max_nodes=None, verbose=False):
+    """Greedy pair CSE over rows that may already reference existing nodes."""
     iw = max(1, int(in_max).bit_length())
     rng = [(0, in_max)] * n_in
-    width = [iw] * n_in  # operand width of each signal as a row term
+    for a, b, rel in nodes:
+        rng.append(_node_range(rng[a], rng[b], rel))
+    width = [iw] * n_in + [bits_for(*r) for r in rng[n_in:]]  # operand width per signal
+    max_nodes = None if max_nodes is None else len(nodes) + max_nodes
 
     pairs = defaultdict(set)  # key -> set of row indices containing that signed pair
     for j, r in enumerate(rows):
@@ -162,10 +167,64 @@ def cse(W, score="count", in_max=1, max_nodes=None, verbose=False):
     return Graph(n_in, nodes, rows)
 
 
+def _tree(terms, nodes, n_in):
+    """Balanced pair tree over signed terms; returns (signal, sign) of the sum."""
+    terms = list(terms)
+    while len(terms) > 1:
+        nxt = []
+        for i in range(0, len(terms) - 1, 2):
+            (a, sa), (b, sb) = terms[i], terms[i + 1]
+            nodes.append((a, b, sa * sb))
+            nxt.append((n_in + len(nodes) - 1, sa))
+        if len(terms) % 2:
+            nxt.append(terms[-1])
+        terms = nxt
+    return terms[0]
+
+
+def block_cse(W, block=16, score="bits", in_max=1, max_nodes=None, **_):
+    """Block-structured compile (learned T-MAC in hardware).
+
+    1. In each block of `block` inputs, collect the distinct row sub-patterns (up to sign).
+    2. Share adds among those patterns (pair CSE), then reduce each to ONE signal.
+    3. Rows sum their +/- pattern signals; finish with pair CSE across rows.
+    """
+    H, N = W.shape
+    n_in, nodes = N, []
+    pat_rows, pat_of = [], {}  # pattern sub-rows (input terms); (block, key) -> pattern idx
+    use = [[] for _ in range(H)]  # per row: (pattern idx, sign)
+    for b0 in range(0, N, block):
+        sub = W[:, b0:b0 + block]
+        for r in range(H):
+            nz = np.nonzero(sub[r])[0]
+            if not len(nz):
+                continue
+            f = int(sub[r, nz[0]])
+            key = (b0, tuple(int(v) * f for v in sub[r]))
+            if key not in pat_of:
+                pat_of[key] = len(pat_rows)
+                pat_rows.append({b0 + int(i): int(sub[r, i]) * f for i in nz})
+            use[r].append((pat_of[key], f))
+    g = _cse_rows(n_in, pat_rows, nodes, score, in_max)  # share inside/among patterns
+    nodes = g.nodes
+    sig = [_tree(sorted(pr.items()), nodes, n_in) for pr in g.rows]  # pattern -> (signal, sign)
+    rows = []
+    for r in range(H):
+        row = {}
+        for pi, f in use[r]:
+            s_, sg = sig[pi]
+            row[s_] = row.get(s_, 0) + f * sg
+        rows.append({k: v for k, v in row.items() if v})
+        assert all(abs(v) == 1 for v in rows[-1].values())
+    return _cse_rows(n_in, rows, nodes, score, in_max, max_nodes)
+
+
 MODES = {
     "naive": lambda W, **kw: naive(W),
     "cse": lambda W, **kw: cse(W, score="count", **kw),
     "cse_bits": lambda W, **kw: cse(W, score="bits", **kw),
+    "block16": lambda W, **kw: block_cse(W, block=16, **{k: v for k, v in kw.items() if k != "score"}),
+    "block8": lambda W, **kw: block_cse(W, block=8, **{k: v for k, v in kw.items() if k != "score"}),
 }
 
 

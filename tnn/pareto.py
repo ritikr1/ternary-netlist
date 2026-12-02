@@ -26,26 +26,31 @@ CONFIGS = {
     **{f"fanin={k}": ["--fanin", str(k)] for k in (96, 64, 48, 32)},
     **{f"share={v}": ["--share", str(v)] for v in (0.0003, 0.001, 0.003, 0.01, 0.03, 0.1, 0.3)},
     **{f"sharek4={v}": ["--share", str(v), "--share-topk", "4"] for v in (0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1)},
+    "cb8b16+skip=1.0": ["--codebook", "8", "--block", "16", "--block-skip", "1.0"],
+    "cb8b16+l1=0.3+skip=0.7": ["--codebook", "8", "--block", "16", "--l1", "0.3", "--block-skip", "0.7"],
+    "cb4b16+l1=0.3+skip=0.7": ["--codebook", "4", "--block", "16", "--l1", "0.3", "--block-skip", "0.7"],
     **{f"share={v}+l1=0.3": ["--share", str(v), "--l1", "0.3"] for v in (0.0003, 0.001, 0.003)},
     **{f"sharek4={v}+thresh=0.9": ["--share", str(v), "--share-topk", "4", "--thresh", "0.9"]
        for v in (0.1, 0.3)},
 }
-FAMILY_ORDER = ["baseline", "thresh", "l1", "fanin", "share", "sharek4", "sharek4+thresh", "share+l1"]
+FAMILY_ORDER = ["baseline", "thresh", "l1", "fanin", "share", "sharek4", "sharek4+thresh", "share+l1", "codebook"]
 
 
 def family(name):
     if name == "baseline":
         return name
+    if name.startswith("cb"):
+        return "codebook"
     keys = [p.split("=")[0] for p in name.split("+")]
     return "+".join(keys)
 
 
 def hw_cost(model):
     out = {}
-    for arch, mode, in_max in (("parallel", "cse_bits", 255), ("serial", "naive", 1)):
-        fa = sum(compiler.compile_layer(model[k], mode, in_max=in_max).cost_bits(in_max)
-                 for k in ("w1", "w2"))
-        out[f"fa_{arch}"] = fa
+    for arch, modes, in_max in (("parallel", ("cse_bits", "block16"), 255), ("serial", ("naive",), 1)):
+        out[f"fa_{arch}"] = min(  # best compile mode for this model
+            sum(compiler.compile_layer(model[k], md if k == "w1" else modes[0], in_max=in_max)
+                .cost_bits(in_max) for k in ("w1", "w2")) for md in modes)
     return out
 
 
@@ -64,7 +69,7 @@ def plot(rows, path):
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-    colors = dict(zip(FAMILY_ORDER, ["#222222", "#1f77b4", "#2ca02c", "#9467bd", "#d62728", "#ff7f0e", "#8c564b", "#e377c2"]))
+    colors = dict(zip(FAMILY_ORDER, ["#222222", "#1f77b4", "#2ca02c", "#9467bd", "#d62728", "#ff7f0e", "#8c564b", "#e377c2", "#17becf"]))
     for ax, key, title in ((axes[0], "fa_parallel", "bit-parallel + CSE"),
                            (axes[1], "fa_serial", "bit-serial naive")):
         for fam in FAMILY_ORDER:
