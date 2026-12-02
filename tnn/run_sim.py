@@ -44,7 +44,8 @@ endmodule
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="build/model.npz")
-    p.add_argument("--mode", choices=["naive", "cse"], default="cse")
+    p.add_argument("--mode", choices=["naive", "cse", "cse_bits"], default="cse")
+    p.add_argument("--arch", choices=["serial", "parallel"], default="serial")
     p.add_argument("-n", type=int, default=1000)
     a = p.parse_args()
     os.makedirs("build/sim", exist_ok=True)
@@ -52,7 +53,7 @@ def main():
     model = golden.load(a.model)
     _, _, vx, vy = data.load()
     xs, ys = vx[:a.n], vy[:a.n]
-    v, st = emit_verilog.emit_top(model, a.mode)
+    v, st = emit_verilog.emit_top(model, a.mode, a.arch)
     open("build/sim/tnn_top.v", "w").write(v)
 
     with open("build/sim/vectors.hex", "w") as f:  # pixel i at bits [8i+7:8i]
@@ -74,7 +75,7 @@ def main():
     gl_pred = gl_logits.argmax(1)
     bad_l = int((hw_logits != gl_logits).any(1).sum())
     bad_p = int((hw_pred != gl_pred).sum())
-    print(f"[{a.mode}] {len(xs)} images | logit mismatches {bad_l} | pred mismatches {bad_p} | "
+    print(f"[{a.arch}/{a.mode}] {len(xs)} images | logit mismatches {bad_l} | pred mismatches {bad_p} | "
           f"hw acc {(hw_pred == ys).mean():.4f} | cycles/inference {cycles.max()}")
     sys.exit(1 if bad_l or bad_p else 0)
 

@@ -1,12 +1,18 @@
 """Ternary matrix -> adder graph compiler (ideas 1 + 2).
 
 A layer y = W x with W in {-1,0,+1} is a set of rows, each a signed set of input
-signals. 'naive' sums each row independently. 'cse' greedily extracts the most
-common signed pair across all rows (Hartley/Paar-style multiple-constant
-multiplication) into a shared node, until no pair occurs twice.
+signals. 'naive' sums each row independently. 'cse' greedily extracts a shared
+signed pair across rows (Hartley/Paar-style multiple-constant multiplication)
+into a new node, until nothing is worth sharing.
+
+Two greedy objectives:
+  score="count"  most frequent pair first (minimizes two-input add count)
+  score="bits"   largest full-adder-bit saving first, stop when no pair saves bits.
+                 This is the hardware-relevant one: cost depends on operand widths,
+                 and with bit-serial (1-bit) inputs a row is a cheap popcount.
 
 Graph format:
-  n_inputs : signals 0..n_inputs-1 are layer inputs
+  n_inputs : signals 0..n_inputs-1 are layer inputs, each in [0, in_max]
   nodes    : list of (a, b, rel); node id = n_inputs + index; value = a + rel*b
   rows     : list of dict {signal_id: sign}; output_j = sum(sign * signal)
 """
@@ -17,6 +23,18 @@ from itertools import combinations
 import numpy as np
 
 
+def bits_for(lo, hi):
+    """Signed two's-complement width able to hold [lo, hi]."""
+    w = 1
+    while not (-(1 << (w - 1)) <= lo and hi <= (1 << (w - 1)) - 1):
+        w += 1
+    return w
+
+
+def _node_range(ra, rb, rel):
+    return (ra[0] + rb[0], ra[1] + rb[1]) if rel > 0 else (ra[0] - rb[1], ra[1] - rb[0])
+
+
 class Graph:
     def __init__(self, n_inputs, nodes, rows):
         self.n_inputs, self.nodes, self.rows = n_inputs, nodes, rows
@@ -24,6 +42,25 @@ class Graph:
     def adds(self):
         """Two-input add/sub count: shared nodes + per-row adder trees."""
         return len(self.nodes) + sum(max(len(r) - 1, 0) for r in self.rows)
+
+    def ranges(self, in_max):
+        rng = [(0, in_max)] * self.n_inputs
+        for a, b, rel in self.nodes:
+            rng.append(_node_range(rng[a], rng[b], rel))
+        return rng
+
+    def cost_bits(self, in_max):
+        """Full-adder-bit estimate.
+
+        A shared node costs its output width. A row is a multi-operand sum, built
+        as a compressor tree: about one full adder per operand bit, so it costs the
+        sum of its operand widths (a 1-bit operand costs 1). Inputs are unsigned
+        so they contribute their unsigned width.
+        """
+        rng = self.ranges(in_max)
+        iw = max(1, int(in_max).bit_length())
+        w = [iw] * self.n_inputs + [bits_for(*r) for r in rng[self.n_inputs:]]
+        return sum(w[self.n_inputs:]) + sum(w[s] for r in self.rows for s in r)
 
     def evaluate(self, x):
         """Reference evaluation of the graph (x: int array [batch, n_inputs])."""
@@ -48,7 +85,7 @@ def rows_from_matrix(W):
     return [{int(i): int(W[j, i]) for i in np.nonzero(W[j])[0]} for j in range(W.shape[0])]
 
 
-def naive(W):
+def naive(W, **_):
     return Graph(W.shape[1], [], rows_from_matrix(W))
 
 
@@ -58,28 +95,46 @@ def _key(a, sa, b, sb):
     return (a, b, sa * sb)
 
 
-def cse(W, min_count=2, verbose=False):
+def cse(W, score="count", in_max=1, max_nodes=None, verbose=False):
     n_in = W.shape[1]
     rows = rows_from_matrix(W)
     nodes = []
+    iw = max(1, int(in_max).bit_length())
+    rng = [(0, in_max)] * n_in
+    width = [iw] * n_in  # operand width of each signal as a row term
+
     pairs = defaultdict(set)  # key -> set of row indices containing that signed pair
     for j, r in enumerate(rows):
         for (a, sa), (b, sb) in combinations(sorted(r.items()), 2):
             pairs[_key(a, sa, b, sb)].add(j)
-    heap = [(-len(s), k) for k, s in pairs.items() if len(s) >= min_count]
+
+    def value(k):
+        c = len(pairs.get(k, ()))
+        if c < 2:
+            return None
+        if score == "count":
+            return c
+        a, b, rel = k
+        wn = bits_for(*_node_range(rng[a], rng[b], rel))
+        saving = c * (width[a] + width[b] - wn) - wn  # rows shrink, node costs wn once
+        return saving if saving > 0 else None
+
+    heap = [(-v, k) for k in pairs if (v := value(k)) is not None]
     heapq.heapify(heap)
 
-    while heap:
-        negc, k = heapq.heappop(heap)
-        cur = len(pairs.get(k, ()))
-        if cur < min_count:
+    while heap and (max_nodes is None or len(nodes) < max_nodes):
+        negv, k = heapq.heappop(heap)
+        v = value(k)
+        if v is None:
             continue
-        if cur != -negc:  # stale entry; re-queue with current count
-            heapq.heappush(heap, (-cur, k))
+        if v != -negv:  # stale entry; re-queue with current value
+            heapq.heappush(heap, (-v, k))
             continue
         a, b, rel = k
         n = n_in + len(nodes)
         nodes.append((a, b, rel))
+        rng.append(_node_range(rng[a], rng[b], rel))
+        width.append(bits_for(*rng[-1]))
         touched = set()
         for j in list(pairs[k]):
             r = rows[j]
@@ -97,37 +152,48 @@ def cse(W, min_count=2, verbose=False):
                 touched.add(kk)
             r[n] = sa
         for kk in touched:
-            c = len(pairs[kk])
-            if c >= min_count:
-                heapq.heappush(heap, (-c, kk))
-            elif c == 0:
+            vv = value(kk)
+            if vv is not None:
+                heapq.heappush(heap, (-vv, kk))
+            elif not pairs[kk]:
                 del pairs[kk]
         if verbose and len(nodes) % 500 == 0:
             print(f"  cse: {len(nodes)} shared nodes")
     return Graph(n_in, nodes, rows)
 
 
-def compile_layer(W, mode):
-    return {"naive": naive, "cse": cse}[mode](np.asarray(W))
+MODES = {
+    "naive": lambda W, **kw: naive(W),
+    "cse": lambda W, **kw: cse(W, score="count", **kw),
+    "cse_bits": lambda W, **kw: cse(W, score="bits", **kw),
+}
+
+
+def compile_layer(W, mode, **kw):
+    return MODES[mode](np.asarray(W), **kw)
 
 
 if __name__ == "__main__":
     import argparse
     import golden
 
-    p = argparse.ArgumentParser(description="Report add counts for a trained model")
+    p = argparse.ArgumentParser(description="Report add counts and FA-bit cost for a trained model")
     p.add_argument("model", nargs="?", default="build/model.npz")
+    p.add_argument("--in-max", type=int, default=1, help="1 = bit-serial inputs, 255 = bit-parallel 8-bit")
     a = p.parse_args()
     m = golden.load(a.model)
-    tot = {}
+    tot = defaultdict(lambda: [0, 0])
     for name in ("w1", "w2"):
         W = m[name]
-        for mode in ("naive", "cse"):
-            g = compile_layer(W, mode)
+        for mode in MODES:
+            g = compile_layer(W, mode, in_max=a.in_max)
             x = np.random.randint(0, 256, (64, W.shape[1]))
             assert (g.evaluate(x) == x @ W.astype(np.int64).T).all(), "graph mismatch"
-            tot[mode] = tot.get(mode, 0) + g.adds()
-            print(f"{name} {W.shape} {mode:5s}: adds {g.adds():6d}  shared nodes {len(g.nodes):5d}  "
-                  f"depth {g.depth()}")
-    print(f"TOTAL adds naive {tot['naive']}  cse {tot['cse']}  "
-          f"reduction {tot['naive'] / tot['cse']:.2f}x")
+            fa = g.cost_bits(a.in_max)
+            tot[mode][0] += g.adds()
+            tot[mode][1] += fa
+            print(f"{name} {W.shape} {mode:8s}: adds {g.adds():6d}  FA-bits {fa:7d}  "
+                  f"shared {len(g.nodes):5d}  depth {g.depth()}")
+    base = tot["naive"]
+    for mode, (ad, fa) in tot.items():
+        print(f"TOTAL {mode:8s}: adds {ad:6d} ({base[0] / ad:.2f}x)  FA-bits {fa:7d} ({base[1] / fa:.2f}x)")
