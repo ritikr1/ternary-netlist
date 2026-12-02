@@ -24,21 +24,124 @@ MNIST is downloaded on first run to `build/mnist/`.
 | `data.py` | MNIST loader (no torchvision), integer 2×2 pooling to 16×16 uint8 |
 | `train.py` | ternary QAT. Forward pass == integer model. Knobs: `--thresh`, `--l1`, `--fanin` (idea 3) |
 | `golden.py` | integer reference: `h = clamp(W1·x >> s1, 0, 255)`, `logits = W2·h` |
-| `compiler.py` | ternary matrix → adder graph. `naive` or `cse` (greedy shared signed pairs, idea 2) |
-| `emit_verilog.py` | hardwired, bit-serial (MSB-first) Verilog: 18 cycles/inference (idea 1) |
+| `compiler.py` | ternary matrix → adder graph: `naive`, `cse`, `cse_bits` (largest FA-bit saving), `block16`/`block8` (pattern-per-block). Reports FA-bit cost |
+| `emit_verilog.py` | hardwired Verilog, `--arch serial` (MSB-first, 16 compute cycles) or `--arch parallel` (2 cycles) (idea 1) |
 | `run_sim.py` | Icarus testbench; compares every logit + prediction to golden |
-| `synth.py` | Yosys `synth_xilinx -family xc7` LUT/CARRY4/FF counts |
+| `pareto.py` | trains config × seed grid (incl. codebook); accuracy vs. FA-bits CSV + plot |
+| `logicnets.py` | LogicNets-style truth-table baseline: train, tables, Verilog, sim, synth |
+| `synth.py` | Yosys `synth_xilinx -family xc7` LUT/CARRY4/FF counts; `--sweep` calibrates FA-bits vs. LUTs (about 40 min) |
 
-## Stage-0 results (2026-12-01, seed 0, 30 epochs)
-| | naive | cse |
+## Stage-0 results (2026-12-01, seed 0, 30 epochs, 93.08% integer test accuracy)
+
+Everything below is bit-exact against `golden.py` in Icarus simulation.
+
+| arch | mode | adds | FA-bits | Yosys LUTs | cycles | LUT×cycles |
+|---|---|---|---|---|---|---|
+| serial | naive | 9,158 | 9,231 | 19,459 | 16 | 311k |
+| serial | cse | 2,447 | 8,476 | 15,595 | 16 | 250k |
+| parallel | naive | 9,158 | 73,848 | 113,144 | 2 | 226k |
+| parallel | cse | 2,447 | 27,512 | **39,080** | 2 | **78k** |
+| parallel | cse_bits | 2,530 | 27,435 | 40,340 | 2 | 81k |
+
+Over a 9-point sweep (`make sweep`): **corr(FA-bits, LUT) = 0.995 vs. corr(adds, LUT) = 0.48.**
+The bit-level cost model is validated.
+
+**Findings**
+1. Add count is the wrong metric; full-adder bits are the right one.
+2. Sharing pays off on **wide** operands. Bit-parallel + CSE is 2.9× fewer LUTs than
+   bit-parallel naive, and **4× better LUT×cycles than bit-serial naive**. It fits a Z7-20.
+3. With bit-serial 1-bit inputs, pairwise greedy sharing is nearly useless (a 1+1-bit pair
+   becomes a 2-bit node and saves nothing), and `cse_bits` correctly refuses to share.
+   Serial gains need multi-input group extraction, not pairs.
+4. `cse_bits` ≈ `cse` in parallel mode. Frequency is already a good proxy when widths are uniform.
+
+## Co-training sweep (2026-12-02, `make pareto`, 3 seeds per config)
+
+Training defaults are now lr 1e-2, 60 epochs, batch 128: **96.6 ± 0.3%** (was 93.1%).
+Cost = FA-bits for bit-parallel + `cse_bits`. Plot: `build/pareto/pareto.png`.
+
+| config | accuracy | nonzeros | FA-bits (parallel+CSE) |
+|---|---|---|---|
+| baseline | 96.6 ± 0.3% | 7,982 | 30,311 |
+| fanin=32 | 95.4 ± 0.1% | 2,261 | 12,866 |
+| l1=0.3 | 95.9 ± 0.3% | 2,937 | 14,104 |
+| **l1=1** | **94.1 ± 0.4%** | 1,525 | **7,970** |
+| share=0.0003 | 95.6 ± 0.4% | 3,927 | 15,036 |
+| share=0.001 | 92.2 ± 1.1% | 4,866 | 7,948 |
+| sharek4=0.003 | 92.1 ± 1.1% | 5,222 | 9,004 |
+| share=0.001 + l1=0.3 | 95.4 ± 0.3% | 2,931 | 14,046 |
+
+**Finding: the row-similarity sharing reward (`--share`, cosine² between rows, all-pairs or
+top-k) does NOT beat plain sparsity.** At low λ it acts like a sparsifier. At higher λ rows
+collapse together and accuracy falls (92% at about 8k FA-bits, where L1 gets 94%). It does make
+models far more shareable (about 1.6 FA-bits per nonzero vs. 3.8 baseline and 5.2 for L1), but
+by destroying row diversity, not by sharing sub-patterns.
+Yosys check (seed 0, parallel + `cse_bits`): baseline 30.6k FA → **46.4k LUTs**;
+l1=1 8.1k FA → **10.8k LUTs** (4.3× smaller, fits a Z7-10, bit-exact in sim);
+share=0.001 8.0k FA → 10.0k LUTs.
+
+Takeaway: reward shared **sub-patterns** (blocks or partial sums), not whole-row similarity.
+
+## Block codebook (2026-12-02, seed 0)
+
+`--codebook P --block g [--block-skip t]`: in each block of g inputs, every row uses ± one of
+P shared ternary patterns (sign-invariant k-means on latent weights, STE), and optionally
+skips the whole block. Compile mode `block16`/`block8` builds each distinct pattern once and
+rows add pattern signals; it is bit-exact in sim (parallel and serial). FA-bits are the best
+of `cse_bits` and `block16`:
+
+| hidden | config | accuracy | FA-bits |
+|---|---|---|---|
+| 64 | baseline | 96.9% | 30,629 |
+| 64 | l1=0.3 | 96.4% | 14,607 |
+| 64 | **l1=1** | **94.1%** | **8,066** |
+| 64 | cb8 b16 skip=1.0 | 93.5% | 14,638 |
+| 64 | cb8 b16 l1=0.3 skip=0.7 | 92.1% | 11,453 |
+| 256 | baseline | 98.0% | 112,258 |
+| 256 | l1=0.3 | 97.4% | 38,796 |
+| 256 | **l1=1** | **96.4%** | **19,145** |
+| 256 | cb8 b16 skip=1.0 | 96.6% | 42,340 |
+| 256 | cb8 b16 l1=0.3 skip=0.7 | 95.5% | 28,787 |
+
+**Finding: the learned block codebook also loses to plain L1, at both 64 and 256 rows.**
+With bit-parallel inputs, cost is roughly Σ over rows of Σ operand width. Sparsity removes
+operands outright; sharing merges operands into *wider* ones and constrains the model.
+Sharing gains did not grow enough with 4× rows to change that.
+
+**Side finding: go wide and sparse.** Hidden 256 + L1 (96.4%, 19.1k FA) nearly matches the
+hidden-64 baseline (96.9%, 30.6k FA) at 38% lower cost.
+
+## Baseline: LogicNets (2026-12-02)
+
+`logicnets.py` reimplements LogicNets (Umuroglu et al., FPL 2020) on the same 16×16 data:
+fixed random fan-in F, 2-bit activations, 4-bit outputs, BN, each neuron a truth table with
+F·b input bits, emitted as case statements. All configs are bit-exact vs. truth-table golden in sim.
+Both sides are Yosys `synth_xilinx` LUTs, ours in bit-parallel + `cse_bits`.
+
+| design | accuracy | LUTs |
 |---|---|---|
-| integer test accuracy | 93.08% | 93.08% (same weights) |
-| sim vs golden | 0 mismatches | 0 mismatches / 10,000 |
-| two-input adds | 9,158 | 2,447 (**3.7× fewer**) |
-| Yosys LUTs | 19,459 | 15,595 (**1.25× fewer**) |
-| FFs | 3,586 | 3,586 |
-| cycles / inference | 18 | 18 |
+| LogicNets 256-100-100-100-100-10, F=6 | 91.7% | 49,791 |
+| LogicNets 256-512-256-128-10, F=6 | 92.3% | 86,003 |
+| LogicNets 256-1024-512-256-10, F=6 | 93.9% | 134,507 |
+| LogicNets 256-512-512-256-128-10, F=6 | 94.9% | 169,930 |
+| LogicNets 256-512-256-128-10, F=7 | 94.4% | synthesis abandoned (>1 h, >10 GB) |
+| ours, hidden 64, L1=1 | 94.1% | 10,805 |
+| **ours, hidden 128, L1=1** | **95.9%** | **17,686** |
+| ours, hidden 256, L1=1 | 96.4% | 26,558 |
+| **ours, hidden 128, L1=0.3** | **96.9%** | **34,058** |
+| ours, hidden 256, L1=0.3 | 97.4% | 56,446 |
 
-**Finding:** add count is the wrong cost metric for bit-serial hardware. With 1-bit inputs,
-a naive row is a popcount that packs densely into LUT6s, while CSE nodes are multi-bit adders.
-The CSE objective has to become **bit-width aware** (count full-adder bits, not adds).
+**Finding: sparse ternary adder graphs beat truth-table neurons by about 3–10× in LUTs, at
+higher accuracy.** Truth-table cost is exponential in fan-in × bits, forcing about 6 random 2-bit
+inputs per neuron, so many deep, narrow layers. Adder-graph cost is linear in nonzero weights,
+so neurons can see all 256 8-bit inputs and L1 picks the few that matter.
+
+**Caveats (do not cite yet):**
+1. Our reimplementation, 60 epochs, fixed random connectivity. The published LogicNets,
+   PolyLUT and NeuraLUT models train longer with better tricks, so the real gap is likely smaller.
+2. Yosys, not Vivado, on both sides.
+3. Area only. Clock speed, latency and energy are unmeasured; LogicNets pipelines to high Fmax.
+4. 16×16 MNIST, not the papers' 28×28. Not directly comparable to published numbers.
+
+Reproduce: `python3 logicnets.py --layers 256,512,512,256,128,10 --fanin 6 --bits 2 --epochs 60 --synth`
+(about 30 min); ours: `python3 train.py --hidden 128 --l1 1` then `synth.py`-style parallel/`cse_bits`.
