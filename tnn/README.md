@@ -28,6 +28,7 @@ MNIST is downloaded on first run to `build/mnist/`.
 | `emit_verilog.py` | hardwired Verilog, `--arch serial` (MSB-first, 16 compute cycles) or `--arch parallel` (2 cycles) (idea 1) |
 | `run_sim.py` | Icarus testbench; compares every logit + prediction to golden |
 | `pareto.py` | trains config × seed grid (incl. codebook); accuracy vs. FA-bits CSV + plot |
+| `logicnets.py` | LogicNets-style truth-table baseline: train, tables, Verilog, sim, synth |
 | `synth.py` | Yosys `synth_xilinx -family xc7` LUT/CARRY4/FF counts; `--sweep` calibrates FA-bits vs. LUTs (about 40 min) |
 
 ## Stage-0 results (2026-12-01, seed 0, 30 epochs, 93.08% integer test accuracy)
@@ -109,3 +110,38 @@ Sharing gains did not grow enough with 4× rows to change that.
 
 **Side finding: go wide and sparse.** Hidden 256 + L1 (96.4%, 19.1k FA) nearly matches the
 hidden-64 baseline (96.9%, 30.6k FA) at 38% lower cost.
+
+## Baseline: LogicNets (2026-12-02)
+
+`logicnets.py` reimplements LogicNets (Umuroglu et al., FPL 2020) on the same 16×16 data:
+fixed random fan-in F, 2-bit activations, 4-bit outputs, BN, each neuron a truth table with
+F·b input bits, emitted as case statements. All configs are bit-exact vs. truth-table golden in sim.
+Both sides are Yosys `synth_xilinx` LUTs, ours in bit-parallel + `cse_bits`.
+
+| design | accuracy | LUTs |
+|---|---|---|
+| LogicNets 256-100-100-100-100-10, F=6 | 91.7% | 49,791 |
+| LogicNets 256-512-256-128-10, F=6 | 92.3% | 86,003 |
+| LogicNets 256-1024-512-256-10, F=6 | 93.9% | 134,507 |
+| LogicNets 256-512-512-256-128-10, F=6 | 94.9% | 169,930 |
+| LogicNets 256-512-256-128-10, F=7 | 94.4% | synthesis abandoned (>1 h, >10 GB) |
+| ours, hidden 64, L1=1 | 94.1% | 10,805 |
+| **ours, hidden 128, L1=1** | **95.9%** | **17,686** |
+| ours, hidden 256, L1=1 | 96.4% | 26,558 |
+| **ours, hidden 128, L1=0.3** | **96.9%** | **34,058** |
+| ours, hidden 256, L1=0.3 | 97.4% | 56,446 |
+
+**Finding: sparse ternary adder graphs beat truth-table neurons by about 3–10× in LUTs, at
+higher accuracy.** Truth-table cost is exponential in fan-in × bits, forcing about 6 random 2-bit
+inputs per neuron, so many deep, narrow layers. Adder-graph cost is linear in nonzero weights,
+so neurons can see all 256 8-bit inputs and L1 picks the few that matter.
+
+**Caveats (do not cite yet):**
+1. Our reimplementation, 60 epochs, fixed random connectivity. The published LogicNets,
+   PolyLUT and NeuraLUT models train longer with better tricks, so the real gap is likely smaller.
+2. Yosys, not Vivado, on both sides.
+3. Area only. Clock speed, latency and energy are unmeasured; LogicNets pipelines to high Fmax.
+4. 16×16 MNIST, not the papers' 28×28. Not directly comparable to published numbers.
+
+Reproduce: `python3 logicnets.py --layers 256,512,512,256,128,10 --fanin 6 --bits 2 --epochs 60 --synth`
+(about 30 min); ours: `python3 train.py --hidden 128 --l1 1` then `synth.py`-style parallel/`cse_bits`.
