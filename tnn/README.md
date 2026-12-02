@@ -202,3 +202,44 @@ Learned-LUT networks use each LUT as a neuron fragment; adder graphs spend LUTs 
 For small classifiers, ternary adder graphs look fundamentally less LUT-efficient. The same holds
 for gate counts: differentiable logic gate networks report 98.9% on MNIST with about 16k 2-input gates
 (arXiv 2607.09399), while our 94.9% model needs about 8.8k full adders (about 45k+ gates).
+
+## Mid-size edge LM: TriLM 99M (2026-12-02)
+
+Real pretrained ternary LM (SpectraSuite TriLM 99M, Apache-2.0, `trilm.py` reads it without
+dependencies; download to `build/trilm99m/`). 48.2M ternary linear weights in 112 layers
+(512×512, 1280×512, 512×1280), one scale per tensor, 59% nonzero. Plus 51.5M fp16 embedding/lm_head.
+
+**Compiler sharing vs. size** (`cse_scaling.py`, real 1280×512 layer, 8-bit activations):
+
+| rows | 32 | 64 | 128 | 256 | 512 | 1024 |
+|---|---|---|---|---|---|---|
+| CSE reduction | 1.98× | 2.06× | 2.15× | 2.24× | 2.35× | 2.45× |
+| FA-bits / nonzero | 4.05 | 3.88 | 3.73 | 3.58 | 3.40 | 3.27 |
+
+Sharing grows only logarithmically (about +0.1× per doubling).
+
+**Per-token energy and area** (`energy_model.py`, analytic, 45nm Horowitz/Nangate constants,
+batch-1 decode at 20 tok/s, ternary linear layers only):
+
+| design | dynamic µJ/token | area mm² @45nm |
+|---|---|---|
+| A int8 weights from DRAM + MAC | 7,723 | — (off-chip) |
+| B ternary weights from DRAM | 1,543 | — (off-chip) |
+| C 4-bit ROM + MAC (Taalas-like) | 35.7 | 23.1 |
+| **C3 ternary ROM + adders** | **13.2** | **9.3** |
+| D hardwired adder graph (ours) | **3.5** | **600** |
+
+With leakage at about 1 mW/mm², D's leakage (30 mJ/token at 20 tok/s) swamps everything. D only
+wins energy if its 600 mm² is fully power-gated, and even then it costs **65× the area** of C3.
+At 1000 tok/s, leakage amortizes but D is still 28× worse total than C3.
+
+**Findings:**
+1. **Fully hardwiring ternary weights as adder logic is the wrong design for edge LMs.**
+   Lowest dynamic energy (about 4× below ternary ROM), but 65× the area, and leakage dominates at
+   edge token rates. A 3× better compiler would not change that.
+2. **Ternary ROM next to a few time-multiplexed adders (C3) is the sweet spot:** about 2.5× smaller
+   and 2.7× lower energy than Taalas-style 4-bit ROM, and about 100× lower energy than streaming
+   int8 weights from DRAM. Ternary's win is **bits per weight in ROM**, not multiplier-free math.
+3. Caveats: analytic 45nm model with rough ROM/leakage constants (see file header). Ternary
+   quality at 99M lags 4-bit (Spectra: the gap closes with scale, about 3.9B+). The lm_head
+   (25.8M fp16) and KV cache are outside this comparison and matter at this size.
