@@ -51,16 +51,22 @@ def main():
     os.makedirs("build/sim", exist_ok=True)
 
     model = golden.load(a.model)
-    _, _, vx, vy = data.load()
+    pixels = model["w1"].shape[1] // max(1, golden.therm(model))
+    _, _, vx, vy = data.load(28 if pixels == 784 else 16)
     xs, ys = vx[:a.n], vy[:a.n]
     v, st = emit_verilog.emit_top(model, a.mode, a.arch)
     open("build/sim/tnn_top.v", "w").write(v)
 
-    with open("build/sim/vectors.hex", "w") as f:  # pixel i at bits [8i+7:8i]
-        for img in xs:
-            f.write("".join(f"{int(px):02x}" for px in img[::-1]) + "\n")
-    N, C, A2 = xs.shape[1], st["C"], st["A2"]
-    tb = (TB.replace("{NB}", str(N * 8 - 1)).replace("{NM}", str(len(xs) - 1))
+    codes = golden.encode(model, xs)  # layer-1 input codes; code i at bits [iw*i +: iw]
+    iw = max(1, golden.in_max(model).bit_length()) if a.arch == "parallel" else 8
+    N, C, A2 = codes.shape[1], st["C"], st["A2"]
+    with open("build/sim/vectors.hex", "w") as f:
+        for row in codes:
+            v = 0
+            for c in row[::-1]:
+                v = (v << iw) | int(c)
+            f.write(f"{v:0{(N * iw + 3) // 4}x}\n")
+    tb = (TB.replace("{NB}", str(N * iw - 1)).replace("{NM}", str(len(xs) - 1))
             .replace("{LB}", str(C * A2 - 1)).replace("{C}", str(C)).replace("{A2}", str(A2))
             .replace("{VEC}", "build/sim/vectors.hex").replace("{OUT}", "build/sim/out.txt"))
     open("build/sim/tb.v", "w").write(tb)

@@ -175,3 +175,30 @@ The LogicNets "win" does not survive contact with the state of the art.** Pipeli
 
 Likely reason: our neurons add **8-bit** activations with wide adders. The winners use 1–2-bit
 (thermometer/binary) signals and learned LUT-6 functions, which map 1:1 onto FPGA fabric.
+
+## Low-bit activations (2026-12-02, 28×28)
+
+`train.py --res 28 --therm T --h-bits B`: thermometer-coded inputs (T bits/pixel; T=1 is binary),
+B-bit hidden activations, and a learned integer bias per hidden neuron. The parallel emitter
+and testbench handle any code width; everything is bit-exact in sim (10k images).
+
+Real Yosys LUTs (bit-parallel + `cse_bits`, binary input, 2-bit hidden, L1=1):
+
+| hidden | accuracy | FA-bits | Yosys LUTs |
+|---|---|---|---|
+| 64 | 93.7% | 4,663 | 9,523 |
+| 128 | 94.9% | 8,764 | 17,812 |
+| 256 | 96.0% | 18,113 | 35,834 |
+
+Full sweep (FA-bits only): 16 configs of therm {1,2} × h-bits {1,2} × hidden {64,128,256} × L1 {1,3}.
+2-bit hidden beats 1-bit at equal cost, and binary input is as good as 2-bit thermometer.
+
+**Finding: low-bit activations do not close the gap.** 1-bit popcount trees cost about 2 LUTs per
+FA-bit (vs. 1.38 for 8-bit adders), so the real gain over 8-bit is small. We remain about 8–17×
+behind DWN (97.8%, 2.1k LUTs) and NeuraLUT-Assemble (97.9%, 5.1k LUTs).
+
+**Interpretation:** on an FPGA the native primitive is a 6-input LUT that computes *any* function.
+Learned-LUT networks use each LUT as a neuron fragment; adder graphs spend LUTs on arithmetic.
+For small classifiers, ternary adder graphs look fundamentally less LUT-efficient. The same holds
+for gate counts: differentiable logic gate networks report 98.9% on MNIST with about 16k 2-input gates
+(arXiv 2607.09399), while our 94.9% model needs about 8.8k full adders (about 45k+ gates).

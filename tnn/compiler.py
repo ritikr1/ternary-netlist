@@ -256,3 +256,10 @@ if __name__ == "__main__":
     base = tot["naive"]
     for mode, (ad, fa) in tot.items():
         print(f"TOTAL {mode:8s}: adds {ad:6d} ({base[0] / ad:.2f}x)  FA-bits {fa:7d} ({base[1] / fa:.2f}x)")
+
+
+def model_cost(model, mode="cse_bits"):
+    """FA-bit cost of a whole model in bit-parallel form, using each layer's real input range."""
+    import golden
+    return (compile_layer(model["w1"], mode, in_max=golden.in_max(model)).cost_bits(golden.in_max(model))
+            + compile_layer(model["w2"], mode, in_max=golden.h_max(model)).cost_bits(golden.h_max(model)))

@@ -61,6 +61,8 @@ def emit_graph_module(name, g, in_max):
 def emit_top(model, mode, arch="serial", max_nodes=None):
     if arch == "parallel":
         return emit_top_parallel(model, mode, max_nodes)
+    assert golden.therm(model) == 0 and golden.h_max(model) == 255 and not golden.bias(model).any(), \
+        "serial arch supports only raw 8-bit inputs/hidden without bias; use --arch parallel"
     W1, W2, s1 = model["w1"], model["w2"], int(model["s1"])
     H, N, C = W1.shape[0], W1.shape[1], W2.shape[0]
     g1 = compiler.compile_layer(W1, mode, in_max=1, max_nodes=max_nodes)
@@ -171,21 +173,29 @@ endmodule
 def emit_top_parallel(model, mode, max_nodes=None):
     W1, W2, s1 = model["w1"], model["w2"], int(model["s1"])
     H, N, C = W1.shape[0], W1.shape[1], W2.shape[0]
-    g1 = compiler.compile_layer(W1, mode, in_max=255, max_nodes=max_nodes)
-    g2 = compiler.compile_layer(W2, mode, in_max=255, max_nodes=max_nodes)
-    m1, ow1 = emit_graph_module("layer1_graph", g1, 255)
-    m2, ow2 = emit_graph_module("layer2_graph", g2, 255)
+    im1, hm = golden.in_max(model), golden.h_max(model)
+    iw, hb = max(1, im1.bit_length()), hm.bit_length()  # input / hidden code widths
+    b1 = golden.bias(model)
+    g1 = compiler.compile_layer(W1, mode, in_max=im1, max_nodes=max_nodes)
+    g2 = compiler.compile_layer(W2, mode, in_max=hm, max_nodes=max_nodes)
+    m1, ow1 = emit_graph_module("layer1_graph", g1, im1)
+    m2, ow2 = emit_graph_module("layer2_graph", g2, hm)
+    bw = max(ow1, bits_for(int(b1.min(initial=0)), int(b1.max(initial=0)))) + 1  # y1 + bias width
+    rq = f"  wire [{H * bw - 1}:0] ybus;\n" + "\n".join(
+        f"  assign ybus[{i * bw} +: {bw}] = $signed(y1[{i * ow1} +: {ow1}]) "
+        f"{'-' if b < 0 else '+'} {bw}'sd{abs(int(b))};" for i, b in enumerate(b1))
     top = f"""
-// Hardwired ternary MLP {N}->{H}->{C}, mode={mode}, arch=parallel, s1={s1}
+// Hardwired ternary MLP {N}->{H}->{C}, mode={mode}, arch=parallel, s1={s1},
+// input code {iw} bit(s), hidden {hb} bit(s)
 module tnn_top (
   input clk, input rst, input start,
-  input [{N * 8 - 1}:0] x,
+  input [{N * iw - 1}:0] x,
   output reg done,
   output reg [3:0] pred,
   output [{C * ow2 - 1}:0] logits
 );
-  reg [{N * 8 - 1}:0] xr;
-  reg [{H * 8 - 1}:0] hr;
+  reg [{N * iw - 1}:0] xr;
+  reg [{H * hb - 1}:0] hr;
   reg [{C * ow2 - 1}:0] acc2;
   reg [1:0] phase;
   wire [{H * ow1 - 1}:0] y1;
@@ -194,12 +204,14 @@ module tnn_top (
   layer2_graph L2 (.x(hr), .y(y2));
   assign logits = acc2;
 
-  wire [{H * 8 - 1}:0] hq;  // clamp(y1 >>> s1, 0, 255)
+  // requantize: clamp((y1 + b1) >>> s1, 0, {hm})
+{rq}
+  wire [{H * hb - 1}:0] hq;
   genvar i;
   generate
     for (i = 0; i < {H}; i = i + 1) begin : rq
-      wire signed [{ow1 - 1}:0] sh = $signed(y1[i*{ow1} +: {ow1}]) >>> {s1};
-      assign hq[i*8 +: 8] = sh[{ow1 - 1}] ? 8'd0 : (sh > {ow1}'sd255 ? 8'd255 : sh[7:0]);
+      wire signed [{bw - 1}:0] sh = $signed(ybus[i*{bw} +: {bw}]) >>> {s1};
+      assign hq[i*{hb} +: {hb}] = sh[{bw - 1}] ? {hb}'d0 : (sh > {bw}'sd{hm} ? {hb}'d{hm} : sh[{hb - 1}:0]);
     end
   endgenerate
 
@@ -225,7 +237,7 @@ module tnn_top (
 endmodule
 """
     stats = {"adds_l1": g1.adds(), "adds_l2": g2.adds(), "A2": ow2, "C": C,
-             "fa_bits": g1.cost_bits(255) + g2.cost_bits(255), "cycles": 2}
+             "fa_bits": g1.cost_bits(im1) + g2.cost_bits(hm), "cycles": 2}
     return m1 + "\n" + m2 + top, stats
 
 

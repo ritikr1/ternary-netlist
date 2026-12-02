@@ -90,11 +90,14 @@ def codebook_quant(w, C, thresh, update=True, iters=2, skip=0.0):
 
 
 class TernaryMLP(nn.Module):
-    def __init__(self, hidden, thresh, fanin, n_in=256):
+    def __init__(self, hidden, thresh, fanin, n_in=256, therm=0, h_bits=8):
         super().__init__()
+        self.therm, self.h_bits = therm, h_bits
+        self.hmax = float(2 ** h_bits - 1)
+        self.bias = nn.Parameter(torch.zeros(hidden))  # layer-1 bias in units of 2^s1
         self.w1 = nn.Parameter(torch.randn(hidden, n_in) * 0.05)
         self.w2 = nn.Parameter(torch.randn(10, hidden) * 0.05)
-        self.log2s = nn.Parameter(torch.tensor(8.0))  # requant shift, rounded in forward
+        self.log2s = nn.Parameter(torch.tensor(2.0 if therm else 8.0))  # requant shift, rounded
         self.temp = nn.Parameter(torch.tensor(-6.0))  # loss-only logit scale (argmax-invariant)
         self.thresh, self.fanin = thresh, fanin
         self.share_topk = 0
@@ -118,13 +121,17 @@ class TernaryMLP(nn.Module):
 
     def s1(self):
         s = self.log2s
-        return s + (torch.round(s) - s).detach()
+        return torch.clamp(s + (torch.round(s) - s).detach(), min=0)  # shift >= 0
 
-    def forward(self, x):  # x: float tensor holding uint8 values
+    def b1(self):
+        b = self.bias * torch.pow(2.0, self.s1())
+        return b + (torch.round(b) - b).detach()  # integer bias, STE
+
+    def forward(self, x):  # x: float tensor holding encoded input codes (golden.encode)
         q1 = self.q1(update=self.training)
         q2 = Ternary.apply(self.w2, self.thresh, self.fanin)
-        acc1 = x @ q1.t()
-        h = torch.clamp(FloorSTE.apply(acc1 * torch.pow(2.0, -self.s1())), 0, 255)
+        acc1 = x @ q1.t() + self.b1()
+        h = torch.clamp(FloorSTE.apply(acc1 * torch.pow(2.0, -self.s1())), 0, self.hmax)
         return (h @ q2.t()) * torch.exp(self.temp)
 
     def share_score(self):
@@ -147,7 +154,10 @@ class TernaryMLP(nn.Module):
             return {
                 "w1": self.q1(update=False).numpy().astype(np.int8),
                 "w2": Ternary.apply(self.w2, self.thresh, self.fanin).numpy().astype(np.int8),
-                "s1": np.int64(int(torch.round(self.log2s).item())),
+                "s1": np.int64(int(self.s1().item())),
+                "b1": self.b1().numpy().astype(np.int64),
+                "therm": np.int64(self.therm),
+                "h_bits": np.int64(self.h_bits),
             }
 
 
@@ -163,6 +173,8 @@ def main():
     p.add_argument("--codebook", type=int, default=0, help="patterns per block (0 = off)")
     p.add_argument("--block", type=int, default=8)
     p.add_argument("--res", type=int, default=16, choices=[16, 28], help="input resolution")
+    p.add_argument("--therm", type=int, default=0, help="thermometer bits per pixel (0 = raw 8-bit)")
+    p.add_argument("--h-bits", type=int, default=8, help="hidden activation bits")
     p.add_argument("--block-skip", type=float, default=0.0,
                    help="zero row-blocks with latent norm < this x mean block norm")
     p.add_argument("--out", default="build/model.npz")
@@ -173,8 +185,9 @@ def main():
     torch.manual_seed(a.seed)
 
     tx, ty, vx, vy = data.load(a.res)
-    X, Y = torch.tensor(tx, dtype=torch.float32), torch.tensor(ty)
-    m = TernaryMLP(a.hidden, a.thresh, a.fanin, n_in=tx.shape[1])
+    enc = golden.encode({"therm": a.therm, "w1": None}, tx)
+    X, Y = torch.tensor(enc.astype(np.uint8)), torch.tensor(ty)
+    m = TernaryMLP(a.hidden, a.thresh, a.fanin, n_in=enc.shape[1], therm=a.therm, h_bits=a.h_bits)
     m.share_topk = a.share_topk
     if a.codebook:
         m.enable_codebook(a.codebook, a.block)
@@ -185,7 +198,7 @@ def main():
         perm = torch.randperm(len(X))
         for i in range(0, len(X), a.bs):
             idx = perm[i:i + a.bs]
-            loss = F.cross_entropy(m(X[idx]), Y[idx])
+            loss = F.cross_entropy(m(X[idx].float()), Y[idx])
             if a.l1:
                 loss = loss + a.l1 * (m.w1.abs().mean() + m.w2.abs().mean())
             if a.share:
