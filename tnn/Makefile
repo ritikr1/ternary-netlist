@@ -10,6 +10,9 @@ stats:            ## adds + FA-bit cost per mode, bit-serial and bit-parallel in
 	$(PY) compiler.py $(MODEL)
 	$(PY) compiler.py $(MODEL) --in-max 255
 
+test:             ## fast checks on random models (no dataset or training needed)
+	$(PY) test_pipeline.py
+
 sim:              ## Icarus simulation, bit-exact vs golden.py on full test set
 	$(PY) run_sim.py --model $(MODEL) --arch serial --mode cse -n 10000
 	$(PY) run_sim.py --model $(MODEL) --arch serial --mode naive -n 2000
@@ -28,4 +31,4 @@ pareto:           ## co-training sweep: accuracy vs FA-bits over knobs x 3 seeds
 verilog:
 	$(PY) emit_verilog.py --model $(MODEL) --mode cse --out build/tnn_top.v
 
-.PHONY: all train stats sim synth sweep pareto verilog
+.PHONY: all train stats test sim synth sweep pareto verilog

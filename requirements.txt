@@ -1,0 +1,4 @@
+# Tested with Python 3.9, numpy 2.0.2, torch 2.8.0
+numpy>=1.24
+torch>=2.0
+matplotlib>=3.5  # only for pareto.py

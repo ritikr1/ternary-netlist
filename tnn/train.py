@@ -94,7 +94,9 @@ class TernaryMLP(nn.Module):
         super().__init__()
         self.therm, self.h_bits = therm, h_bits
         self.hmax = float(2 ** h_bits - 1)
-        self.bias = nn.Parameter(torch.zeros(hidden))  # layer-1 bias in units of 2^s1
+        # Layer-1 bias in units of 2^s1. Learned only for low-bit models: the bit-serial
+        # emitter takes raw 8-bit inputs and has no bias term, so 8-bit models keep it at zero.
+        self.bias = nn.Parameter(torch.zeros(hidden), requires_grad=bool(therm) or h_bits < 8)
         self.w1 = nn.Parameter(torch.randn(hidden, n_in) * 0.05)
         self.w2 = nn.Parameter(torch.randn(10, hidden) * 0.05)
         self.log2s = nn.Parameter(torch.tensor(2.0 if therm else 8.0))  # requant shift, rounded

@@ -1,7 +1,7 @@
 # tnn — model-as-netlist ternary inference
 
 Ternary weights are compiled into **wires and a shared adder graph**, with no weight memory.
-Stage 0 (MNIST 16×16, 256→64→10 MLP) runs end to end on a laptop. Stage 1 (keyword spotting
+Stage 0 (MNIST 16×16, 256→64→10 MLP) runs end to end on a laptop, in simulation only: no FPGA run yet. Stage 1 (keyword spotting
 on the Zybo mic) is specced in `kws/README.md`.
 
 ```
@@ -13,7 +13,7 @@ train.py ─► build/model.npz ─► compiler.py (naive | cse) ─► emit_ver
 ## Setup
 ```bash
 brew install yosys icarus-verilog
-pip install torch numpy
+pip install -r ../requirements.txt
 make all
 ```
 MNIST is downloaded on first run to `build/mnist/`.
@@ -29,11 +29,14 @@ MNIST is downloaded on first run to `build/mnist/`.
 | `run_sim.py` | Icarus testbench; compares every logit + prediction to golden |
 | `pareto.py` | trains config × seed grid (incl. codebook); accuracy vs. FA-bits CSV + plot |
 | `logicnets.py` | LogicNets-style truth-table baseline: train, tables, Verilog, sim, synth |
+| `test_pipeline.py` | regression tests on random models, about 5 s (`make test`) |
 | `synth.py` | Yosys `synth_xilinx -family xc7` LUT/CARRY4/FF counts; `--sweep` calibrates FA-bits vs. LUTs (about 40 min) |
 
 ## Stage-0 results (2026-12-01, seed 0, 30 epochs, 93.08% integer test accuracy)
 
-Everything below is bit-exact against `golden.py` in Icarus simulation.
+Everything below is bit-exact against `golden.py` in Icarus simulation. Reproduce this model with
+`python3 train.py --lr 2e-3 --epochs 30 --bs 256`; the training defaults have since changed. With the
+current defaults (96.9%), `cse` gives 18,205 LUTs serial and 46,010 parallel.
 
 | arch | mode | adds | FA-bits | Yosys LUTs | cycles | LUT×cycles |
 |---|---|---|---|---|---|---|
@@ -169,8 +172,10 @@ Ours on 28×28 (`train.py --res 28`; LUTs estimated as 1.38 × FA-bits, the meas
 | hidden 128, L1=1 | 96.2% | 32,550 | ~45k |
 | hidden 256, L1=1 | 96.6% | 50,024 | ~69k |
 
-**Conclusion: our approach beats 2020–2024 LUT-network methods (LogicNets, PolyLUT, NeuraLUT),
-but current methods (DWN, NeuraLUT-Assemble, TreeLUT) are about 9–20× smaller at higher accuracy.
+**Conclusion: current methods (DWN, NeuraLUT-Assemble, TreeLUT) are roughly 9–20× smaller at equal or
+higher accuracy, and PolyLUT-Add is about 3× smaller at similar accuracy. Our estimates are in the
+range of NeuraLUT, but they are Yosys-based and the published numbers are Vivado post-P&R, so this
+does not show a win over any published design.
 The LogicNets "win" does not survive contact with the state of the art.** Pipelining cannot close that gap, so it was not built.
 
 Likely reason: our neurons add **8-bit** activations with wide adders. The winners use 1–2-bit
@@ -238,8 +243,8 @@ At 1000 tok/s, leakage amortizes but D is still 28× worse total than C3.
    Lowest dynamic energy (about 4× below ternary ROM), but 65× the area, and leakage dominates at
    edge token rates. A 3× better compiler would not change that.
 2. **Ternary ROM next to a few time-multiplexed adders (C3) is the sweet spot:** about 2.5× smaller
-   and 2.7× lower energy than Taalas-style 4-bit ROM, and about 100× lower energy than streaming
-   int8 weights from DRAM. Ternary's win is **bits per weight in ROM**, not multiplier-free math.
+   and 2.7× lower dynamic energy than Taalas-style 4-bit ROM, and about 16× lower energy than streaming
+   int8 weights from DRAM at 20 tok/s with leakage included (more at higher token rates). Ternary's win is **bits per weight in ROM**, not multiplier-free math.
 3. Caveats: analytic 45nm model with rough ROM/leakage constants (see file header). Ternary
    quality at 99M lags 4-bit (Spectra: the gap closes with scale, about 3.9B+). The lm_head
    (25.8M fp16) and KV cache are outside this comparison and matter at this size.

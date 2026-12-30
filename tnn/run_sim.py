@@ -41,26 +41,18 @@ endmodule
 """
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--model", default="build/model.npz")
-    p.add_argument("--mode", choices=["naive", "cse", "cse_bits", "block16", "block8"], default="cse")
-    p.add_argument("--arch", choices=["serial", "parallel"], default="serial")
-    p.add_argument("-n", type=int, default=1000)
-    a = p.parse_args()
-    os.makedirs("build/sim", exist_ok=True)
-
-    model = golden.load(a.model)
-    pixels = model["w1"].shape[1] // max(1, golden.therm(model))
-    _, _, vx, vy = data.load(28 if pixels == 784 else 16)
-    xs, ys = vx[:a.n], vy[:a.n]
-    v, st = emit_verilog.emit_top(model, a.mode, a.arch)
-    open("build/sim/tnn_top.v", "w").write(v)
+def simulate(model, xs, mode, arch, workdir="build/sim"):
+    """Run the generated Verilog on pixels xs. Returns (pred, cycles, logits) per image."""
+    os.makedirs(workdir, exist_ok=True)
+    path = lambda name: os.path.join(workdir, name)
+    v, st = emit_verilog.emit_top(model, mode, arch)
+    with open(path("tnn_top.v"), "w") as f:
+        f.write(v)
 
     codes = golden.encode(model, xs)  # layer-1 input codes; code i at bits [iw*i +: iw]
-    iw = max(1, golden.in_max(model).bit_length()) if a.arch == "parallel" else 8
+    iw = max(1, golden.in_max(model).bit_length()) if arch == "parallel" else 8
     N, C, A2 = codes.shape[1], st["C"], st["A2"]
-    with open("build/sim/vectors.hex", "w") as f:
+    with open(path("vectors.hex"), "w") as f:
         for row in codes:
             v = 0
             for c in row[::-1]:
@@ -68,15 +60,29 @@ def main():
             f.write(f"{v:0{(N * iw + 3) // 4}x}\n")
     tb = (TB.replace("{NB}", str(N * iw - 1)).replace("{NM}", str(len(xs) - 1))
             .replace("{LB}", str(C * A2 - 1)).replace("{C}", str(C)).replace("{A2}", str(A2))
-            .replace("{VEC}", "build/sim/vectors.hex").replace("{OUT}", "build/sim/out.txt"))
-    open("build/sim/tb.v", "w").write(tb)
+            .replace("{VEC}", path("vectors.hex")).replace("{OUT}", path("out.txt")))
+    with open(path("tb.v"), "w") as f:
+        f.write(tb)
 
-    subprocess.run(["iverilog", "-g2012", "-o", "build/sim/a.out", "build/sim/tb.v",
-                    "build/sim/tnn_top.v"], check=True)
-    subprocess.run(["vvp", "-n", "build/sim/a.out"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["iverilog", "-g2012", "-o", path("a.out"), path("tb.v"), path("tnn_top.v")], check=True)
+    subprocess.run(["vvp", "-n", path("a.out")], check=True, stdout=subprocess.DEVNULL)
+    out = np.loadtxt(path("out.txt"), dtype=np.int64, ndmin=2)
+    return out[:, 0], out[:, 1], out[:, 2:]
 
-    out = np.loadtxt("build/sim/out.txt", dtype=np.int64, ndmin=2)
-    hw_pred, cycles, hw_logits = out[:, 0], out[:, 1], out[:, 2:]
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", default="build/model.npz")
+    p.add_argument("--mode", choices=["naive", "cse", "cse_bits", "block16", "block8"], default="cse")
+    p.add_argument("--arch", choices=["serial", "parallel"], default="serial")
+    p.add_argument("-n", type=int, default=1000)
+    a = p.parse_args()
+
+    model = golden.load(a.model)
+    pixels = model["w1"].shape[1] // max(1, golden.therm(model))
+    _, _, vx, vy = data.load(28 if pixels == 784 else 16)
+    xs, ys = vx[:a.n], vy[:a.n]
+    hw_pred, cycles, hw_logits = simulate(model, xs, a.mode, a.arch)
     gl_logits, _ = golden.forward(model, xs)
     gl_pred = gl_logits.argmax(1)
     bad_l = int((hw_logits != gl_logits).any(1).sum())
